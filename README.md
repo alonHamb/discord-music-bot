@@ -134,6 +134,20 @@ Discord only shows slash commands to members whose roles have **Use Application 
 others don't, turn it on: Server Settings → Roles → @everyone (or their role) → Permissions → Use Application
 Commands. They also need to be able to see and write in the channel.
 
+## Forbidden sounds (admins only)
+
+`/forbidden add <link>` downloads the song, analyzes its sound (an audio fingerprint, like Shazam's) and puts it on
+the server's forbidden list. From then on the bot listens to the first 20 seconds of every song before playing it
+and skips any that sounds the same, whichever upload or link it comes from, also inside playlists and the queue.
+Uploads recognized this way are remembered, so they're skipped at once next time. `/forbidden list` and
+`/forbidden remove` manage the list (kept in `forbidden.json`, next to `playlists.json`). Only members with
+**Administrator** see and can use these commands.
+
+Recognizing sound needs Chromaprint: FFmpeg builds that include it (Debian's, and the BtbN/Gyan "full" builds on
+Windows) or the `fpcalc` program (`apk add chromaprint`, which the Alpine installer does; `apt install
+libchromaprint-tools`). The log's first lines say which one is used (`sound matching: ...`). Without either, only
+the exact link given is blocked.
+
 ## Nickname commands
 
 Renaming the bot to a nickname that starts with `/` runs a command, then the bot puts its nickname back:

@@ -26,6 +26,7 @@ from dotenv import load_dotenv
 
 import matching
 import platform_links
+import sound_match
 import streaming_links
 
 load_dotenv(os.getenv("BOT_ENV_FILE"))  # the Windows installer points this at its settings file; default: .env
@@ -67,6 +68,10 @@ YDL_OPTIONS = {
     "js_runtimes": {JS_RUNTIME[0]: {"path": JS_RUNTIME[1]}},  # YouTube needs a JS runtime to unlock formats
 }
 
+
+# Recognizing forbidden sounds (/forbidden): FFmpeg's built-in Chromaprint, else the fpcalc program.
+FINGERPRINT = sound_match.Fingerprinter(FFMPEG, os.getenv("FPCALC_PATH") or find_exe("fpcalc"))
+CHECK_SECONDS = 20  # how much of each song is listened to before it plays, to compare with the forbidden sounds
 
 PREFETCH_LEAD = 25  # seconds before a song ends to start preparing the next one
 PREFETCH_POLL = 2  # how often (seconds) to check whether the playing song is that close to its end
@@ -114,10 +119,15 @@ class BufferedAudio(discord.AudioSource):
     it sped up. So playback only starts once audio is buffered (wait_ready), and the buffer rides out short stalls.
     """
 
-    def __init__(self, inner: discord.AudioSource, ahead: int = 250, start: float = 0):
+    def __init__(self, inner: discord.AudioSource, ahead: int = 250, start: float = 0, keep_head: int = 0):
         self._inner = inner
         self.start = start  # where in the song the audio begins (seconds), when resuming partway through
-        self._frames: queue.Queue[bytes] = queue.Queue(maxsize=ahead)
+        # keep_head: also keep a copy of the first frames (for the forbidden-sound check), so the buffer has to hold
+        # at least that many before playback starts.
+        self._frames: queue.Queue[bytes] = queue.Queue(maxsize=max(ahead, keep_head))
+        self._keep_head = keep_head
+        self.head: list[bytes] = []
+        self._head_done = threading.Event()
         self._stop = threading.Event()
         self._ended = threading.Event()
         self.frames_in = 0  # decoded so far
@@ -141,6 +151,10 @@ class BufferedAudio(discord.AudioSource):
                 data = b""
             if data:
                 self.frames_in += 1
+                if len(self.head) < self._keep_head:
+                    self.head.append(data)
+            if not data or len(self.head) >= self._keep_head:
+                self._head_done.set()
             while not self._stop.is_set():
                 try:
                     self._frames.put(data, timeout=0.5)
@@ -156,6 +170,12 @@ class BufferedAudio(discord.AudioSource):
         deadline = time.monotonic() + timeout
         while self._frames.qsize() < frames and not self._ended.is_set() and time.monotonic() < deadline:
             time.sleep(0.05)
+
+    def wait_head(self, timeout: float = 120) -> bytes:
+        """Block until the first `keep_head` frames are decoded (or the song ended), and return them as one PCM blob."""
+        self._head_done.wait(timeout)
+        head, self.head = b"".join(self.head), []
+        return head
 
     def read(self) -> bytes:
         try:
@@ -177,31 +197,49 @@ class BufferedAudio(discord.AudioSource):
 class Stream:
     """A song being downloaded and decoded (yt-dlp -> FFmpeg -> buffer), ready to hand to Discord."""
 
-    def __init__(self, url: str, fast: bool = True, start: float = 0):
+    def __init__(self, url: str, fast: bool = True, start: float = 0, check: bool = False):
         self.downloader = open_stream(url, fast)
         # Starting partway (resuming after a restart): FFmpeg reads the song from the beginning and drops the audio
         # before `start`, since a pipe can't seek.
         skip = f"-ss {start:.2f} " if start else ""
         self.audio = BufferedAudio(PipedFFmpegAudio(self.downloader, executable=FFMPEG, before_options="-loglevel error",
-                                                    options=f"-vn {skip}-af {NORMALIZE_FILTER}"), start=start)
+                                                    options=f"-vn {skip}-af {NORMALIZE_FILTER}"), start=start,
+                                 keep_head=CHECK_SECONDS * 50 if check else 0)
 
     def close(self):
         self.audio.cleanup()
         self.downloader.kill()
 
     @classmethod
-    async def open(cls, track: "Track") -> "Stream":
-        """Match the song if needed, start it, and wait until 1 s of audio is ready."""
+    async def open(cls, track: "Track", guild_id: int | None = None) -> "Stream":
+        """Match the song if needed, start it, and wait until 1 s of audio is ready.
+
+        With `guild_id`, raises Forbidden instead if the song is on that server's forbidden list: by its link, or
+        (when there are forbidden sounds to compare with) by how its first CHECK_SECONDS sound.
+        """
         if track.needs_match:
             await track.start_matching()
+        if guild_id is not None and (entry := forbidden.known(guild_id, track)):
+            raise Forbidden(entry)
+        check = guild_id is not None and FINGERPRINT.available and forbidden.has_sounds(guild_id)
         start = track.resume_at
-        stream = cls(track.page_url, start=start)
+        stream = cls(track.page_url, start=start, check=check)
         await asyncio.to_thread(stream.audio.wait_ready)
         if stream.audio.failed:  # the fast way got nothing (YouTube hiccup): retry the usual, slower way
             stream.close()
             print(f"Fast start failed for {track.title!r}; retrying the slower way.")
-            stream = cls(track.page_url, fast=False, start=start)
+            stream = cls(track.page_url, fast=False, start=start, check=check)
             await asyncio.to_thread(stream.audio.wait_ready)
+        if check:
+            head = await asyncio.to_thread(stream.audio.wait_head)
+            try:
+                entry = await forbidden.match_sound(guild_id, track, head)
+            except Exception as e:
+                print(f"Couldn't check {track.title!r} against the forbidden sounds: {e!r}")
+                entry = None
+            if entry:
+                stream.close()
+                raise Forbidden(entry)
         return stream
 
 
@@ -378,6 +416,99 @@ class PlaylistStore:
 playlists = PlaylistStore(PLAYLISTS_FILE)
 
 
+class Forbidden(Exception):
+    """The song about to play is on the server's forbidden list."""
+
+    def __init__(self, entry: dict):
+        super().__init__(entry["title"])
+        self.entry = entry
+
+
+def song_keys(t: Track) -> set[str]:
+    """What identifies a song's upload: its YouTube video (however the link is written), else its links."""
+    keys = set()
+    for url in (t.page_url, t.link):
+        if url and url.startswith("http"):
+            m = platform_links.YOUTUBE_ID_RE.search(url)
+            keys.add(f"youtube:{m.group(1)}" if m else url.strip())
+    return keys
+
+
+class ForbiddenStore:
+    """Sounds an admin forbade, per server, kept in forbidden.json: {guild_id: [{title, url, duration, added_by,
+    fingerprint, keys}]}. `fingerprint` is the song's sound (sound_match.pack; None if it couldn't be analyzed) and
+    `keys` the uploads known to be it: the one given, plus every other one recognized by its sound since."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.data: dict[str, list[dict]] = json.loads(path.read_text("utf-8")) if path.exists() else {}
+        self._unpacked: dict[str, list[int]] = {}
+
+    def save(self):
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, indent=1, ensure_ascii=False), "utf-8")
+        tmp.replace(self.path)
+
+    def guild(self, guild_id: int) -> list[dict]:
+        return self.data.setdefault(str(guild_id), [])
+
+    def fingerprint(self, entry: dict) -> list[int]:
+        packed = entry.get("fingerprint")
+        if not packed:
+            return []
+        if packed not in self._unpacked:
+            self._unpacked[packed] = sound_match.unpack(packed)
+        return self._unpacked[packed]
+
+    def has_sounds(self, guild_id: int) -> bool:
+        return any(e.get("fingerprint") for e in self.data.get(str(guild_id), []))
+
+    def known(self, guild_id: int, track: Track) -> dict | None:
+        """The entry this exact upload is known to be, if any (no download needed)."""
+        keys = song_keys(track)
+        return next((e for e in self.data.get(str(guild_id), []) if keys & set(e["keys"])), None)
+
+    def same_sound(self, guild_id: int, fingerprint: list[int]) -> dict | None:
+        return next((e for e in self.data.get(str(guild_id), [])
+                     if (ref := self.fingerprint(e)) and sound_match.same_song(fingerprint, ref)), None)
+
+    async def match_sound(self, guild_id: int, track: Track, head: bytes) -> dict | None:
+        """The forbidden entry that `head` (48 kHz stereo PCM from the start of `track`) sounds like, if any.
+        A match is remembered by its link, so that upload is caught at once next time."""
+        if not head:
+            return None
+        fingerprint = await asyncio.to_thread(FINGERPRINT.from_pcm, head, 48000, 2)
+        entry = await asyncio.to_thread(self.same_sound, guild_id, fingerprint) if fingerprint else None
+        if entry:
+            entry["keys"] = sorted(set(entry["keys"]) | song_keys(track))
+            self.save()
+            print(f"{track.title!r} sounds like the forbidden {entry['title']!r}.")
+        return entry
+
+
+forbidden = ForbiddenStore(PLAYLISTS_FILE.with_name("forbidden.json"))
+
+
+def fingerprint_url(url: str) -> list[int]:
+    """Download a song and fingerprint its sound (up to sound_match.REFERENCE_SECONDS). Blocking: run in a thread."""
+    seconds = sound_match.REFERENCE_SECONDS
+    for fast in (True, False):  # like Stream.open: the fast way sometimes gets nothing; then try the usual way
+        downloader = open_stream(url, fast)
+        decoder = subprocess.Popen(
+            [FFMPEG, "-loglevel", "error", "-i", "pipe:0", "-vn", "-t", str(seconds), "-af", NORMALIZE_FILTER,
+             "-f", "s16le", "-ar", "11025", "-ac", "1", "pipe:1"],
+            stdin=downloader.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        downloader.stdout.close()  # the decoder has it now
+        try:
+            fingerprint = FINGERPRINT.from_stream(decoder.stdout, 11025, 1, seconds)
+        finally:
+            decoder.kill()
+            downloader.kill()
+        if fingerprint:
+            return fingerprint
+    return []
+
+
 def track_to_dict(t: Track) -> dict:
     return {"title": t.title, "url": t.page_url, "duration": t.duration, "link": t.link, "artist": t.artist, "song": t.song}
 
@@ -522,13 +653,20 @@ class MusicBot(discord.Client):
 
         stream = None
         prepared = player.take_prefetch(track)
-        if prepared:  # got ready while the previous song played: starts with no gap
-            try:
-                stream = await prepared
-            except Exception as e:
-                print(f"Preparing {track.title!r} ahead failed ({e!r}); starting it now instead.")
-        if stream is None:
-            stream = await Stream.open(track)
+        try:
+            if prepared:  # got ready while the previous song played: starts with no gap
+                try:
+                    stream = await prepared
+                except Forbidden:
+                    raise
+                except Exception as e:
+                    print(f"Preparing {track.title!r} ahead failed ({e!r}); starting it now instead.")
+            if stream is None:
+                stream = await Stream.open(track, guild.id)
+        except Forbidden as f:
+            if player.current is track:  # not skipped or stopped meanwhile
+                self.skip_forbidden(guild, track, f.entry)
+            return
         if not still_wanted():
             stream.close()
             return
@@ -549,6 +687,19 @@ class MusicBot(discord.Client):
             player.announced = track
             asyncio.create_task(self._announce(player, track))
 
+    def skip_forbidden(self, guild: discord.Guild, track: Track, entry: dict):
+        """Move on from `track` (on the forbidden list) without playing it; it isn't looped or queued again."""
+        player = self.player(guild.id)
+        print(f"Skipped {track.title!r} in {guild.name}: forbidden ({entry['title']!r}).")
+        player.current = None  # so play_next doesn't loop it back in
+        player.discard_prefetch()
+        like = "" if entry["title"] == track.title else f" (it's **{entry['title']}**)"
+        if player.channel:
+            asyncio.create_task(player.channel.send(
+                f"Skipped **{track.title}**{like}: it's on this server's forbidden sounds list.",
+                allowed_mentions=discord.AllowedMentions.none()))
+        self.play_next(guild)
+
     async def _announce(self, player: GuildPlayer, track: Track):
         if not player.channel:
             return
@@ -565,7 +716,7 @@ class MusicBot(discord.Client):
             if remaining <= PREFETCH_LEAD:
                 upcoming = player.peek_next()
                 if upcoming and not player.prefetched:
-                    player.prefetched = (upcoming, asyncio.create_task(Stream.open(upcoming)))
+                    player.prefetched = (upcoming, asyncio.create_task(Stream.open(upcoming, guild.id)))
                 return
             await asyncio.sleep(PREFETCH_POLL)
 
@@ -664,7 +815,8 @@ async def restore_state():
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} (id {bot.user.id})")
-    print(f"ffmpeg: {FFMPEG or 'NOT FOUND'} | JS runtime: {JS_RUNTIME[1] and ' '.join(JS_RUNTIME) or 'NOT FOUND'}")
+    print(f"ffmpeg: {FFMPEG or 'NOT FOUND'} | JS runtime: {JS_RUNTIME[1] and ' '.join(JS_RUNTIME) or 'NOT FOUND'}"
+          f" | sound matching: {FINGERPRINT.name}")
     if not bot.restored:  # on_ready also runs after every reconnect: restore only once
         bot.restored = True
         await restore_state()
@@ -768,6 +920,14 @@ async def enqueue(guild: discord.Guild, send, tracks: list[Track], playlist: str
                   channel: discord.abc.Messageable | None, shuffled: bool = False):
     """Add tracks to the queue, start playing if idle, and report back with `send`.
     Later songs are announced in `channel` as they start. `shuffled` shuffles the new tracks first."""
+    allowed = [t for t in tracks if not forbidden.known(guild.id, t)]
+    if len(allowed) < len(tracks):
+        left_out = len(tracks) - len(allowed)
+        await send(f"Left out **{songs(left_out)}** on this server's forbidden sounds list." if allowed or playlist
+                   else "That song is on this server's forbidden sounds list, so it won't play.")
+        if not allowed:
+            return
+        tracks = allowed
     if shuffled:
         tracks = random.sample(tracks, len(tracks))
     player = bot.player(guild.id)
@@ -1191,6 +1351,106 @@ async def playlist_delete(interaction: discord.Interaction, name: str):
 
 
 bot.tree.add_command(playlist_group)
+
+
+# Admins only: Discord hides these from everyone else (a server can change that in Server Settings → Integrations,
+# so each command checks too).
+forbidden_group = app_commands.Group(name="forbidden", description="Sounds this server never plays (admins only)",
+                                     guild_only=True, default_permissions=discord.Permissions(administrator=True))
+
+
+async def not_admin(interaction: discord.Interaction) -> bool:
+    if interaction.user.guild_permissions.administrator:
+        return False
+    await interaction.response.send_message("Only server admins can change the forbidden sounds.", ephemeral=True)
+    return True
+
+
+async def forbidden_position_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[int]]:
+    choices = [(i, f"{i}. {e['title']}") for i, e in enumerate(forbidden.guild(interaction.guild_id), 1)]
+    return [app_commands.Choice(name=label[:100], value=i) for i, label in choices if current.lower() in label.lower()][:25]
+
+
+@forbidden_group.command(name="add", description="Analyze a song's sound and never play it here, from any link or playlist")
+@app_commands.describe(link="Link to the song (YouTube, SoundCloud, Spotify, Apple Music) or search terms")
+async def forbidden_add(interaction: discord.Interaction, link: str):
+    if await not_admin(interaction):
+        return
+    await interaction.response.defer(thinking=True)
+    try:
+        tracks, collection = await fetch_tracks(link, interaction.user.display_name)
+    except Exception as e:
+        return await interaction.followup.send(f"Couldn't load that: `{e}`")
+    if collection and len(tracks) > 1:
+        return await interaction.followup.send("That's a playlist. Give me one song's link.")
+    track = tracks[0]
+    if track.needs_match:  # Spotify/Apple Music: analyze the YouTube upload that would play
+        await track.start_matching()
+    guild_id = interaction.guild_id
+    if entry := forbidden.known(guild_id, track):
+        return await interaction.followup.send(f"**{entry['title']}** is already forbidden.")
+
+    fingerprint = await asyncio.to_thread(fingerprint_url, track.page_url) if FINGERPRINT.available else []
+    if FINGERPRINT.available and not fingerprint:
+        return await interaction.followup.send(f"Couldn't get the sound of **{track.title}**, so nothing was added. "
+                                               "Try again, or try another link to it.")
+    if fingerprint and (entry := await asyncio.to_thread(forbidden.same_sound, guild_id, fingerprint)):
+        entry["keys"] = sorted(set(entry["keys"]) | song_keys(track))
+        forbidden.save()
+        return await interaction.followup.send(f"That sounds like **{entry['title']}**, which is already forbidden. "
+                                               "I'll skip this link too.")
+    forbidden.guild(guild_id).append({
+        "title": track.title, "url": track.web_url or link.strip(), "duration": track.duration,
+        "added_by": interaction.user.id, "fingerprint": sound_match.pack(fingerprint) if fingerprint else None,
+        "keys": sorted(song_keys(track)),
+    })
+    forbidden.save()
+    how = ("Any upload of it that sounds the same is skipped too, also in playlists." if fingerprint else
+           "This bot can't analyze sound (it needs Chromaprint: install `chromaprint`/fpcalc, or an FFmpeg built "
+           "with it), so only this exact link is skipped.")
+    msg = f"Forbidden **{track.title}** ({track.length}). {how}"
+    player = bot.player(guild_id)
+    if player.current and forbidden.known(guild_id, player.current):
+        do_skip(interaction.guild)
+        msg += " It was playing, so I skipped it."
+    await interaction.followup.send(msg)
+
+
+@forbidden_group.command(name="list", description="Show the sounds this server never plays")
+async def forbidden_list(interaction: discord.Interaction):
+    if await not_admin(interaction):
+        return
+    entries = forbidden.guild(interaction.guild_id)
+    if not entries:
+        return await interaction.response.send_message("Nothing is forbidden. Add a song with `/forbidden add`.",
+                                                       ephemeral=True)
+    lines = [f"**Forbidden sounds**: {songs(len(entries))}"]
+    for i, e in enumerate(entries[:20], 1):
+        length = clock(e["duration"]) if e.get("duration") else "?:??"
+        sound = "" if e.get("fingerprint") else ", exact link only"
+        lines.append(f"`{i}.` [{e['title'][:70]}](<{e['url']}>) ({length}{sound}), added by <@{e['added_by']}>")
+    if len(entries) > 20:
+        lines.append(f"...and {len(entries) - 20} more.")
+    await interaction.response.send_message("\n".join(lines), ephemeral=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
+
+
+@forbidden_group.command(name="remove", description="Allow a forbidden sound again")
+@app_commands.describe(position="The sound to allow again (start typing its name or number)")
+@app_commands.autocomplete(position=forbidden_position_autocomplete)
+async def forbidden_remove(interaction: discord.Interaction, position: int):
+    if await not_admin(interaction):
+        return
+    entries = forbidden.guild(interaction.guild_id)
+    if not 1 <= position <= len(entries):
+        return await interaction.response.send_message(
+            f"Pick a number from the list (`/forbidden list`)." if entries else "Nothing is forbidden.", ephemeral=True)
+    removed = entries.pop(position - 1)
+    forbidden.save()
+    await interaction.response.send_message(f"**{removed['title']}** can play again.")
+
+
+bot.tree.add_command(forbidden_group)
 
 
 @bot.tree.command(name="help", description="List the bot's commands")

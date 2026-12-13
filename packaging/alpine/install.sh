@@ -40,6 +40,8 @@ if apk search -x deno 2>/dev/null | grep -q '^deno-'; then
 else
     quiet apk add nodejs
 fi
+# fpcalc (Chromaprint) recognizes songs by their sound for /forbidden; Alpine's FFmpeg doesn't have it built in.
+apk add chromaprint >>"$INSTALL_LOG" 2>&1 || step "couldn't install chromaprint: /forbidden will only block exact links"
 
 # --- User, folders, settings -------------------------------------------------------------------------------------
 getent group "$SERVICE" >/dev/null || addgroup -S "$SERVICE"
