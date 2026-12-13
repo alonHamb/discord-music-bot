@@ -1353,16 +1353,16 @@ async def playlist_delete(interaction: discord.Interaction, name: str):
 bot.tree.add_command(playlist_group)
 
 
-# Admins only: Discord hides these from everyone else (a server can change that in Server Settings → Integrations,
-# so each command checks too).
-forbidden_group = app_commands.Group(name="forbidden", description="Sounds this server never plays (admins only)",
-                                     guild_only=True, default_permissions=discord.Permissions(administrator=True))
+# Admins only. Each command checks when it's run: registered with Discord's own admin-only setting, the commands
+# didn't show up at all, not even for admins.
+forbidden_group = app_commands.Group(name="forbidden", description="Sounds this server never plays (admins only)")
 
 
 async def not_admin(interaction: discord.Interaction) -> bool:
-    if interaction.user.guild_permissions.administrator:
+    perms = getattr(interaction.user, "guild_permissions", None)  # None in DMs
+    if interaction.guild and perms and perms.administrator:
         return False
-    await interaction.response.send_message("Only server admins can change the forbidden sounds.", ephemeral=True)
+    await interaction.response.send_message("Only server admins can use this, in a server.", ephemeral=True)
     return True
 
 
